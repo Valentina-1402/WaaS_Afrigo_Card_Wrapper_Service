@@ -1,0 +1,102 @@
+name: card-wrapper-api
+
+trigger:
+  branches:
+    include:
+    - dev
+    - staging
+    - master
+  paths:
+    include:
+    - '*'
+
+variables:
+  dockerRegistryServiceConnection: CafeOne ACR
+  imageRepository: 'card-wrapper-api'
+  
+jobs:
+- job: BuildAndPush
+  pool:
+    vmImage: 'ubuntu-latest'
+  steps:
+  - checkout: self
+    persistCredentials: true    
+    
+  - script: |
+      if [ "$(Build.SourceBranch)" = "refs/heads/master" ]; then
+        echo "##vso[task.setvariable variable=ENVIRONMENT;isOutput=true]prod"
+        echo "##vso[task.setvariable variable=DEPLOY_PATH;isOutput=true]k8s/prod"
+      elif [ "$(Build.SourceBranch)" = "refs/heads/staging" ]; then
+        echo "##vso[task.setvariable variable=ENVIRONMENT;isOutput=true]staging"
+        echo "##vso[task.setvariable variable=DEPLOY_PATH;isOutput=true]k8s/staging"
+      else
+        echo "##vso[task.setvariable variable=ENVIRONMENT;isOutput=true]dev"
+        echo "##vso[task.setvariable variable=DEPLOY_PATH;isOutput=true]k8s/dev"
+      fi
+    name: setVariables
+    displayName: 'Set Environment Variables'
+
+  - task: Docker@2
+    displayName: Build Docker image
+    inputs:
+      containerRegistry: $(dockerRegistryServiceConnection)
+      repository: $(imageRepository)
+      command: build
+      Dockerfile: '**/Dockerfile'
+      tags: |
+        $(setVariables.ENVIRONMENT)-$(Build.BuildId)
+
+  - task: Docker@2
+    displayName: Push Docker image
+    inputs:
+      containerRegistry: $(dockerRegistryServiceConnection)
+      repository: $(imageRepository)
+      command: push
+      tags: |
+        $(setVariables.ENVIRONMENT)-$(Build.BuildId)
+
+  # ✅ Ensure GitHub repo exists before syncing
+  - script: |
+      echo "Ensuring GitHub repo exists..."
+      REPO_NAME="waas-afrigo-card-wrapper-service"
+
+      STATUS=$(curl -o /dev/null -s -w "%{http_code}\n" \
+        -H "Authorization: token $(GITHUB_TOKEN)" \
+        https://api.github.com/repos/Cone-Venture-Studio/$REPO_NAME)
+
+      if [ "$STATUS" = "404" ]; then
+        echo "Repo not found, creating..."
+        curl -X POST \
+          -H "Authorization: token $(GITHUB_TOKEN)" \
+          -H "Accept: application/vnd.github.v3+json" \
+          https://api.github.com/orgs/Cone-Venture-Studio/repos \
+          -d "{\"name\":\"$REPO_NAME\",\"private\":true}"
+      else
+        echo "Repo already exists or token has no permission."
+      fi
+    displayName: 'Ensure GitHub Repo Exists'
+
+  # ✅ Sync ADO repo to GitHub
+  - script: |
+      echo "Configuring Git for GitHub sync..."
+      git config user.email "mosesonwuzua@gmail.com"
+      git config user.name "monwuzua"
+
+      REPO_NAME="waas-afrigo-card-wrapper-service"
+
+      git remote add github https://$(GITHUB_USER):$(GITHUB_TOKEN)@github.com/Cone-Venture-Studio/$REPO_NAME.git || \
+      git remote set-url github https://$(GITHUB_USER):$(GITHUB_TOKEN)@github.com/Cone-Venture-Studio/$REPO_NAME.git
+
+      echo "Fetching all branches..."
+      git fetch --all
+
+      echo "Creating local branches for push..."
+      for branch in $(git branch -r | grep -v '\->'); do
+        b=$(echo $branch | sed 's#origin/##')
+        git branch --track $b $branch || true
+      done
+
+      echo "Pushing all branches and tags to GitHub..."
+      git push github --all
+      git push github --tags
+    displayName: 'Sync Repo to GitHub Org'
